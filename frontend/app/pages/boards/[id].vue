@@ -11,9 +11,11 @@ const VARIANTS: Record<BoardObject['type'], Component> = {
   'circle': CircleShape,
 }
 
-const { objects, load, addObject, resizeObject, updateText, updateStyle } = useBoard()
+const { objects, load, disconnect, addObject, resizeObject, updateText, updateStyle } = useBoard()
 const board = await useBoards().getBoard(useRoute().params.id as string)
 if (board) await load(board.id)
+// Leaving the board closes the live connection.
+onBeforeUnmount(disconnect)
 
 // Local UI state of this user; it is not part of the shared board state.
 const scale = ref(1)
@@ -23,6 +25,33 @@ const editingId = ref<string | null>(null)
 
 const gesture = useObjectGesture(scale)
 useShortcuts(selectedId, editingId)
+
+// What the others should know about this user: selection, visible area and cursor.
+const { peers, followingId, share, follow } = usePresence()
+watch(selectedId, id => share({ selectedId: id }))
+watch([offset, scale], () => {
+  const x = (window.innerWidth / 2 - offset.value.x) / scale.value
+  const y = (window.innerHeight / 2 - offset.value.y) / scale.value
+  share({ view: { x, y, scale: scale.value } })
+}, { immediate: true })
+
+function onPointerMove(event: PointerEvent) {
+  share({ cursor: { x: (event.clientX - offset.value.x) / scale.value, y: (event.clientY - offset.value.y) / scale.value } })
+}
+
+// Following: the center of what the other sees stays in the center of this window.
+const followed = computed(() => peers.value.find(peer => peer.id === followingId.value))
+watch(() => followed.value?.view, (view) => {
+  if (!view) return
+  scale.value = view.scale
+  offset.value = { x: window.innerWidth / 2 - view.x * view.scale, y: window.innerHeight / 2 - view.y * view.scale }
+}, { immediate: true })
+
+// Scrolling or dragging the canvas yourself ends following.
+function onCanvasPointerDown() {
+  selectedId.value = null
+  follow(null)
+}
 
 const selectedObject = computed(() => objects.value.find(object => object.id === selectedId.value))
 
@@ -62,7 +91,14 @@ function onEdit(object: BoardObject) {
     </Button>
   </div>
   <div v-else>
-    <InfiniteCanvas v-model:scale="scale" v-model:offset="offset" @pointerdown="selectedId = null">
+    <InfiniteCanvas
+      v-model:scale="scale"
+      v-model:offset="offset"
+      @pointerdown="onCanvasPointerDown"
+      @wheel="follow(null)"
+      @pointermove="onPointerMove"
+      @pointerleave="share({ cursor: null })"
+    >
       <component
         :is="VARIANTS[object.type]"
         v-for="object in objects"
@@ -76,7 +112,9 @@ function onEdit(object: BoardObject) {
         @text="(text: string) => updateText(object.id, text)"
         @resize="(rect: Rect) => resizeObject(object.id, rect)"
       />
+      <PeerLayer :objects="objects" :peers="peers" :scale="scale" />
     </InfiniteCanvas>
+    <PeerAvatars />
     <ObjectContextBar
       v-if="selectedObject"
       :object="selectedObject"
